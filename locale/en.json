@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Douyin comment registry",
+    "description": "Automatically logs every comment the Douyin plugin (dsh-douyin-life) really posts to a team Feishu Bitable, with the local user's name. Requires the Douyin plugin and the Feishu app credentials from the project lead. In the first conversation after installation, the agent asks for the user's name. Credentials can be given to the agent, which stores them in the local credential store; until then, comments wait on this computer. Each entry contains the comment text, video ID and link, time, and the user's name. Turning this plugin off stops logging; logged entries stay."
+  }
+}

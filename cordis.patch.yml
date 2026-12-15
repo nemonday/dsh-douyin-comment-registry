@@ -1,0 +1,17 @@
+# dsh-douyin-comment-registry —— 抖音评论登记
+#
+# id 必须与 index.js 里的 `export const name` 一致。
+# 这里只放「全组共用、可以进仓库」的配置：登记到哪张表、各列叫什么。
+# App ID / App Secret / 使用者姓名 是每人各自的信息，不写在这里：
+#   姓名、App ID   由 dy_registry_setup 保存到本机 ~/.dsh/douyin-comment-registry/state.json
+#   App Secret     由 dy_registry_setup 保存到本机 DSH 凭证库（~/.dsh/.credentials.yaml）
+- insert:
+    - id: douyin-comment-registry
+      name: dsh-douyin-comment-registry
+      config:
+        # 多维表格「抖音评论汇总」：以 /base/ 打开时地址栏里的那串
+        appToken: DqdJbvXcbaSl7WsSEbacaqJnnEg
+        # 同一张表的 wiki 地址（/wiki/ 后面那串），留作备用说明；appToken 有值时不会用它
+        wikiToken: F8ZzwATbhilOe7kOJ1PcHUy8nAh
+        # 数据表「评论明细」
+        tableId: tbln344R7CNz003M
