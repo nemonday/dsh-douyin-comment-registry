@@ -73,7 +73,7 @@ function harness(t, opts = {}) {
   const timers = new Map()
   let timerSeq = 0
   const reg = createRegistry({
-    config: normalizeConfig({ appId: 'cli_test', tableId: TABLE, retry: { maxAttempts: 3, baseDelayMs: 1000, slowRetryMs: 3_600_000 }, pollSeconds: 3600, ...config }),
+    config: normalizeConfig({ appId: 'cli_test', operatorName: '张三', tableId: TABLE, retry: { maxAttempts: 3, baseDelayMs: 1000, slowRetryMs: 3_600_000 }, pollSeconds: 3600, ...config }),
     stateFile,
     ledgerFile,
     createClient: async () => fake,
@@ -109,12 +109,13 @@ test('账本里出现新评论 → 自动写进表格，并在本地记下已登
     评论内容: '真不错',
     视频ID: '7001',
     视频链接: { link: 'https://www.douyin.com/video/7001', text: 'https://www.douyin.com/video/7001' },
+    姓名: '张三',
   })
   // 登记成功后状态里只留去重键和定位信息，不再留评论全文
   assert.deepEqual(state(h).records['comment|2026-12-16T02:00:00.000Z|7001'], {
     status: 'synced',
     recordId: 'rec1',
-    name: '',
+    name: '张三',
     text: '真不错',
     link: 'https://www.douyin.com/video/7001',
     created: 1_700_000_000_000,
@@ -196,26 +197,42 @@ test('没填 App ID 时同样暂存，并提示缺 App ID', async t => {
   assert.equal(h.reg.promptState().ready, false)
 })
 
-test('姓名没设置时先留空登记；设置姓名后把之前的记录补上姓名', async t => {
-  const h = harness(t)
+test('姓名是必填的：没设置时不往表格写，评论先暂存；设置后一并带姓名写入', async t => {
+  const h = harness(t, { config: { operatorName: '' } })
   h.writeLedger(firstLedger())
   await h.reg.scan()
-  assert.equal([...h.fake.records.values()][0].姓名, undefined)
-  assert.equal(h.reg.status().operatorName, '')
-  assert.equal(h.reg.promptState().operatorName, '')
-  await h.reg.setOperatorName('  张三  ')
-  assert.equal(h.reg.status().operatorName, '张三')
-  assert.deepEqual(h.fake.calls.at(-1), ['update', 'rec1', { 姓名: '张三' }])
-  h.writeLedger(twoLedger())
+  assert.equal(h.fake.records.size, 0, '没姓名就不该往表格写')
+  assert.equal(h.fake.calls.filter(c => c[0] === 'create').length, 0)
+  let st = h.reg.status()
+  assert.equal(st.counts.pending, 1, '评论内容留在本机')
+  assert.equal(st.waitingForName, true)
+  assert.equal(h.reg.promptState().nameRequired, true)
   await h.reg.scan()
-  const rows = [...h.fake.records.values()]
-  assert.equal(rows[0].姓名, '张三')
-  assert.equal(rows[1].姓名, '张三', '设置姓名之后的新评论直接带姓名')
-  assert.equal(state(h).operatorName, '张三')
+  assert.ok(h.logs.filter(l => l.includes('等设置使用者姓名')).length <= 1, '同一批只提示一次')
+  await h.reg.setOperatorName('  李卓新  ')
+  st = h.reg.status()
+  assert.equal(st.waitingForName, false)
+  assert.equal(h.fake.records.size, 1, '设置姓名后立刻写进去')
+  assert.equal([...h.fake.records.values()][0].姓名, '李卓新')
+  assert.equal(state(h).operatorName, '李卓新')
+  assert.equal(state(h).records['comment|2026-12-16T02:00:00.000Z|7001'].name, '李卓新')
+})
+
+test('关掉「姓名必填」时退回旧行为：先留空登记，设置姓名后再补', async t => {
+  const h = harness(t, { config: { operatorName: '', requireOperatorName: false } })
+  h.writeLedger(firstLedger())
+  await h.reg.scan()
+  assert.equal(h.fake.records.size, 1)
+  assert.equal([...h.fake.records.values()][0].姓名, undefined)
+  assert.equal(h.reg.status().waitingForName, false)
+  assert.equal(h.reg.promptState().nameRequired, false)
+  await h.reg.setOperatorName('李卓新')
+  assert.deepEqual(h.fake.calls.at(-1), ['update', 'rec1', { 姓名: '李卓新' }])
+  assert.equal([...h.fake.records.values()][0].姓名, '李卓新')
 })
 
 test('补姓名时某一条失败（比如那一行被人删了）不挡住后面的，并按退避重试', async t => {
-  const h = harness(t)
+  const h = harness(t, { config: { operatorName: '', requireOperatorName: false } })
   h.writeLedger(twoLedger())
   await h.reg.scan()
   h.fake.failUpdateFor.add('rec1')
@@ -585,6 +602,8 @@ test('normalizeConfig：补默认值、夹紧数值、校验字段映射', () =>
   assert.deepEqual(c.fieldMap, DEFAULT_FIELD_MAP)
   assert.equal(c.retry.maxAttempts, 8)
   assert.equal(c.retry.slowRetryMs, 3_600_000)
+  assert.equal(c.requireOperatorName, true, '姓名默认必填')
+  assert.equal(normalizeConfig({ requireOperatorName: 'yes' }).requireOperatorName, true)
   assert.equal(normalizeConfig({ pollSeconds: 0 }).pollSeconds, 1, '轮询间隔最小 1 秒')
   assert.equal(normalizeConfig({ pollSeconds: 999999 }).pollSeconds, 3600)
   assert.equal(normalizeConfig({ kinds: ['comment', '乱写的', 'reply'] }).kinds.join(','), 'comment,reply')

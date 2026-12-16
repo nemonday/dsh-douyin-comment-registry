@@ -32,7 +32,8 @@ export const Config = Schema.object({
   enabled: Schema.boolean().default(DEFAULTS.enabled).description('关掉后不再读账本、不再登记。'),
   dryRun: Schema.boolean().default(DEFAULTS.dryRun).description('试运行：只打日志，不往飞书写。'),
   backfill: Schema.boolean().default(DEFAULTS.backfill).description('设置姓名后，给之前没写姓名的记录补上姓名。'),
-  operatorName: Schema.string().default('').description('使用者姓名（写进表格的「姓名」列）。留空则由模型在首次对话时询问并保存。'),
+  operatorName: Schema.string().default('').description('使用者姓名（写进表格的「姓名」列）。留空则由模型在对话时询问并保存。'),
+  requireOperatorName: Schema.boolean().default(DEFAULTS.requireOperatorName).description('姓名是否必填（默认是）：没设置姓名就不往表格写，评论先暂存在本机，直到设置为止。'),
   appId: Schema.string().default('').description('飞书企业自建应用的 App ID。留空则由 dy_registry_setup 保存到本机。'),
   appToken: Schema.string()
     .default('')

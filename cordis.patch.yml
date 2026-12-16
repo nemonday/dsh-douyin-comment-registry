@@ -15,3 +15,5 @@
         wikiToken: F8ZzwATbhilOe7kOJ1PcHUy8nAh
         # 数据表「评论明细」
         tableId: tbln344R7CNz003M
+        # 姓名是必填的：没设置姓名就不往表格写，评论先暂存在本机
+        requireOperatorName: true
