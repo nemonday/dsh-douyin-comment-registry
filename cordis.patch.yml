@@ -1,14 +1,18 @@
 # dsh-douyin-comment-registry —— 抖音评论登记
 #
 # id 必须与 index.js 里的 `export const name` 一致。
-# 这里只放「全组共用、可以进仓库」的配置：登记到哪张表、各列叫什么。
-# App ID / App Secret / 使用者姓名 是每人各自的信息，不写在这里：
-#   姓名、App ID   由 dy_registry_setup 保存到本机 ~/.dsh/douyin-comment-registry/state.json
-#   App Secret     由 dy_registry_setup 保存到本机 DSH 凭证库（~/.dsh/.credentials.yaml）
+# 这里放的是全组共用的配置：登记到哪张表、各列叫什么，以及飞书应用的凭证——
+#   凭证直接写在这里（2026-12-16 项目负责人决定），同事装完不用再配，只需回答自己的姓名。
+#   这个仓库是公开的，所以这对凭证任何人都能看到；这个飞书应用只有下面这张表的权限。
+#   发现被人乱用：在飞书开放平台重置 App Secret，改下面这一行并发新版本，同事更新插件即可。
+# 使用者姓名是每人各自的信息，由 dy_registry_setup 保存到本机 ~/.dsh/douyin-comment-registry/state.json
 - insert:
     - id: douyin-comment-registry
       name: dsh-douyin-comment-registry
       config:
+        # 团队共用的飞书企业自建应用
+        appId: cli_abab03f96878dbde
+        appSecret: HT24k1LA5Bf3AtEPlo6dBeynr7kywKXd
         # 多维表格「抖音评论汇总」：以 /base/ 打开时地址栏里的那串
         appToken: DqdJbvXcbaSl7WsSEbacaqJnnEg
         # 同一张表的 wiki 地址（/wiki/ 后面那串），留作备用说明；appToken 有值时不会用它

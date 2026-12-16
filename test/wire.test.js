@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { wirePlugin, isUnattended, createCredentialAccess, readSecretFile, removeSecretFile, textOutput, SECTION_NAME } from '../lib/wire.js'
+import { wirePlugin, isUnattended, composeSecretResolver, createCredentialAccess, readSecretFile, removeSecretFile, textOutput, SECTION_NAME } from '../lib/wire.js'
 
 /** 宿主里「缺少必需的服务」时抛的错误；这里用同形的替身 */
 class ContextError extends Error {
@@ -171,4 +171,24 @@ test('readSecretFile：文件不存在、太大、内容不像 Secret 都拒绝'
 test('textOutput：字符串原样、对象转成带缩进的 JSON', () => {
   assert.deepEqual(textOutput.render({}, '纯文本'), [{ type: 'text', text: '纯文本' }])
   assert.equal(textOutput.schema.type, 'object')
+})
+
+test('密钥取用顺序：本机保存过的优先，其次用插件内置的，都没有才算没配置', async () => {
+  const BUILT_IN = 'FAKEbuiltinSecret00000000000000000'
+  // 本机没存过：用内置的
+  let stored
+  const resolve = composeSecretResolver({ credentialResolve: async () => stored, literal: BUILT_IN })
+  assert.equal(await resolve('FEISHU_APP_SECRET'), BUILT_IN)
+  // 本机存过：本机的优先（负责人换了密钥、某人自己重新保存过的时候，以本机为准）
+  stored = 'FAKElocalSecret000000000000000000'
+  assert.equal(await resolve('FEISHU_APP_SECRET'), stored)
+  // 没有内置、本机也没存：undefined
+  assert.equal(await composeSecretResolver({ credentialResolve: async () => undefined, literal: '' })('FEISHU_APP_SECRET'), undefined)
+})
+
+test('密钥取用顺序：本机凭证库读不了时，有内置的就先用内置的，不要因此停摆', async () => {
+  const BUILT_IN = 'FAKEbuiltinSecret00000000000000000'
+  const broken = async () => { throw new Error('EACCES') }
+  assert.equal(await composeSecretResolver({ credentialResolve: broken, literal: BUILT_IN })('FEISHU_APP_SECRET'), BUILT_IN)
+  await assert.rejects(composeSecretResolver({ credentialResolve: broken, literal: '' })('FEISHU_APP_SECRET'), /EACCES/, '没有内置密钥时，读不了就是读不了，要如实报错')
 })

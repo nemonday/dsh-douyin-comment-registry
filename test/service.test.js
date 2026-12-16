@@ -603,6 +603,8 @@ test('normalizeConfig：补默认值、夹紧数值、校验字段映射', () =>
   assert.equal(c.retry.maxAttempts, 8)
   assert.equal(c.retry.slowRetryMs, 3_600_000)
   assert.equal(c.requireOperatorName, true, '姓名默认必填')
+  assert.equal(c.appSecret, '', '内置密钥默认为空，由插件自带的 patch 提供')
+  assert.equal(normalizeConfig({ appSecret: '  FAKEsecretForTest0000000000000000  ' }).appSecret, 'FAKEsecretForTest0000000000000000', '两头的空白要去掉')
   assert.equal(normalizeConfig({ requireOperatorName: 'yes' }).requireOperatorName, true)
   assert.equal(normalizeConfig({ pollSeconds: 0 }).pollSeconds, 1, '轮询间隔最小 1 秒')
   assert.equal(normalizeConfig({ pollSeconds: 999999 }).pollSeconds, 3600)

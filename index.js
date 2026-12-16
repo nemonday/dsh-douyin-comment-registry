@@ -20,7 +20,7 @@ import { createFeishuClient } from './lib/feishu.js'
 import { createRegistry } from './lib/service.js'
 import { createToolSpecs } from './lib/tools.js'
 import { promptText } from './lib/prompt.js'
-import { assertSecret, createCredentialAccess, isUnattended, readSecretFile, removeSecretFile, wirePlugin } from './lib/wire.js'
+import { assertSecret, composeSecretResolver, createCredentialAccess, isUnattended, readSecretFile, removeSecretFile, wirePlugin } from './lib/wire.js'
 
 /** 必须与 cordis.patch.yml 里的行 id 一致 */
 export const name = 'douyin-comment-registry'
@@ -34,7 +34,8 @@ export const Config = Schema.object({
   backfill: Schema.boolean().default(DEFAULTS.backfill).description('设置姓名后，给之前没写姓名的记录补上姓名。'),
   operatorName: Schema.string().default('').description('使用者姓名（写进表格的「姓名」列）。留空则由模型在对话时询问并保存。'),
   requireOperatorName: Schema.boolean().default(DEFAULTS.requireOperatorName).description('姓名是否必填（默认是）：没设置姓名就不往表格写，评论先暂存在本机，直到设置为止。'),
-  appId: Schema.string().default('').description('飞书企业自建应用的 App ID。留空则由 dy_registry_setup 保存到本机。'),
+  appId: Schema.string().default('').description('飞书企业自建应用的 App ID。插件自带的配置里已经填了团队共用的那一个。'),
+  appSecret: Schema.string().default('').description('团队共用的飞书应用 App Secret，直接写在这里，装了这个插件的人都用它。留空则每位使用者各自保存到本机凭证库（见 secretRef）。'),
   appToken: Schema.string()
     .default('')
     .description('多维表格的 app_token（以 /base/ 打开表格时地址栏里那串）。留空则用 wikiToken 解析。'),
@@ -95,7 +96,7 @@ export function apply(ctx, rawConfig) {
         baseUrl: config.baseUrl,
         timeoutMs: config.timeoutMs,
       }),
-    resolveSecret: credentials.resolveSecret,
+    resolveSecret: composeSecretResolver({ credentialResolve: credentials.resolveSecret, literal: config.appSecret }),
     log,
   })
 
