@@ -4,6 +4,9 @@ import { join } from 'node:path'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readdirSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createRegistry } from '../lib/service.js'
+import { createStateStore } from '../lib/state.js'
+import { nextStep } from '../lib/tools.js'
+import { promptText } from '../lib/prompt.js'
 import { FeishuError } from '../lib/feishu.js'
 import { DEFAULT_FIELD_MAP, normalizeConfig } from '../lib/config.js'
 
@@ -65,6 +68,7 @@ function harness(t, opts = {}) {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const ledgerFile = join(dir, 'ledger.json')
   const stateFile = join(dir, 'state.json')
+  const reportDir = join(dir, 'out') // 抖音插件日报所在目录（家目录下的 out/）
   const fake = client || fakeClient()
   let now = 1_700_000_000_000
   const holder = { secret }
@@ -76,6 +80,7 @@ function harness(t, opts = {}) {
     config: normalizeConfig({ appId: 'cli_test', operatorName: '张三', tableId: TABLE, retry: { maxAttempts: 3, baseDelayMs: 1000, slowRetryMs: 3_600_000 }, pollSeconds: 3600, ...config }),
     stateFile,
     ledgerFile,
+    reportDir,
     createClient: async () => fake,
     resolveSecret: opts.resolveSecret || (async () => holder.secret),
     log: (...a) => logs.push(a.join(' ')),
@@ -91,7 +96,7 @@ function harness(t, opts = {}) {
   const writeLedger = ledger => writeFileSync(ledgerFile, JSON.stringify(ledger))
   const setSecret = value => { holder.secret = value }
   const advance = ms => { now += ms }
-  return { reg, fake, dir, ledgerFile, stateFile, writeLedger, logs, setSecret, advance, fire, settle, timers }
+  return { reg, fake, dir, ledgerFile, stateFile, reportDir, writeLedger, logs, setSecret, advance, fire, settle, timers }
 }
 
 const firstLedger = () => ({ comments: [comment('7001', '2026-12-16T02:00:00.000Z', '真不错')], plainComments: {}, replies: {} })
@@ -607,10 +612,363 @@ test('normalizeConfig：补默认值、夹紧数值、校验字段映射', () =>
   assert.equal(normalizeConfig({ appSecret: '  FAKEsecretForTest0000000000000000  ' }).appSecret, 'FAKEsecretForTest0000000000000000', '两头的空白要去掉')
   assert.equal(normalizeConfig({ requireOperatorName: 'yes' }).requireOperatorName, true)
   assert.equal(normalizeConfig({ pollSeconds: 0 }).pollSeconds, 1, '轮询间隔最小 1 秒')
+  assert.equal(c.fullTextRetryMs, 86_400_000, '找全文默认等一天')
+  assert.equal(normalizeConfig({ fullTextRetryMs: 5 }).fullTextRetryMs, 5)
+  assert.equal(normalizeConfig({ fullTextRetryMs: 999_999_999_999 }).fullTextRetryMs, 7 * 86_400_000, '最多等七天')
   assert.equal(normalizeConfig({ pollSeconds: 999999 }).pollSeconds, 3600)
   assert.equal(normalizeConfig({ kinds: ['comment', '乱写的', 'reply'] }).kinds.join(','), 'comment,reply')
   assert.equal(normalizeConfig({ fieldMap: { content: '', date: 123 } }).fieldMap.content, DEFAULT_FIELD_MAP.content)
   assert.equal(normalizeConfig({ fieldMap: { content: '评论' } }).fieldMap.date, DEFAULT_FIELD_MAP.date)
   assert.equal(normalizeConfig({ since: '不是时间' }).since, '')
   assert.equal(normalizeConfig({ since: '2026-12-01T00:00:00+08:00' }).since, '2026-12-01T00:00:00+08:00')
+})
+
+// ───────────── 评论全文：抖音插件的账本对纯文本评论只留前 40 个字 ─────────────
+// 夹具取自真实数据：抖音插件记账时留下的前 40 个字，以及抖音上实际发出去的全文
+const t40 = '这期T7M Pro把屏幕和千级物理分区讲得细，TCL的4+64内存用久也顺，海信'
+const fullText = `${t40}系统广告多、开机慢。`
+const plainLedger = (id, text, at = '2026-12-16T02:00:00.000Z') => ({ comments: [], plainComments: { [id]: { day: at.slice(0, 10), at, text } }, replies: {} })
+/** 模型调用 dy_comment 发评论之后，宿主派发出来的那次工具调用（参数 + 结果） */
+const dyCommentResult = (id, text, extra = {}) => [{ name: 'dy_comment', arguments: { aweme_id: id, text, ...extra } }, { value: { ok: true, text, ...extra }, isError: false }]
+const onlyRow = h => [...h.fake.records.values()][0]
+const promptTextOf = h => promptText(h.reg.promptState())
+
+test('全文：账本里只有前 40 字时，用发评论那一刻记下的全文直接写进表格', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', t40))
+  assert.equal(h.reg.capture(...dyCommentResult('https://www.douyin.com/video/7001', fullText)), 1, '从工具结果里记下了全文')
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+  assert.deepEqual(state(h).captures.map(c => c.text), [fullText], '全文记进了状态文件，重启后还能用')
+})
+
+test('全文：账本先到、全文后到——先按 40 字写表，找到全文后把那一行改成全文，不多写行', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40, '没找到全文时先按账本里的内容写')
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  assert.equal(h.reg.status().recent[0].complete, false)
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText, '找到全文后改的是原来那一行')
+  assert.equal(h.fake.records.size, 1)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+  assert.equal(h.reg.status().recent[0].complete, true)
+  assert.ok(h.logs.some(l => l.includes('完整正文')), '日志里说明补全了')
+})
+
+test('全文：补全时飞书出错——这一行不算丢，退避后再试一次', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  const [recordId] = h.fake.records.keys()
+  h.fake.failUpdateFor.add(recordId)
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40)
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  assert.equal(h.reg.status().fullText.failed, 1)
+  assert.match(h.reg.status().fullText.errors[0], /1254040/)
+  h.fake.failUpdateFor.clear()
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40, '还没到重试时间，不马上再改')
+  h.advance(1000)
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+})
+
+test('全文：回复别人的评论不会被「全文」替换——抖音上发出去的就是前 20 个字', async t => {
+  const h = harness(t)
+  const posted = '这期85寸E5S Pro测评讲得细，但R'
+  h.writeLedger({ comments: [], plainComments: {}, replies: { c1: { day: '2026-12-16', at: '2026-12-16T02:00:00.000Z', aweme_id: '7001', text: posted, ok: true } } })
+  h.reg.capture(...dyCommentResult('7001', `${posted}GB串色还没解决`, { reply_cid: 'c1' }))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], posted)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+})
+
+test('全文：自动跑一轮发出的评论，从抖音插件日报的「动手记录」里找到全文', async t => {
+  const h = harness(t)
+  mkdirSync(h.reportDir, { recursive: true })
+  writeFileSync(join(h.reportDir, '2026-12-16.md'), `# 日报\n\n## 动手记录\n\n- 点赞 某标题：已点\n- 评论「${fullText}」：已发（已回读确认）\n`)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+})
+
+test('全文：日报里有两条都以这 40 个字开头、结尾不同——有歧义就不补，保持账本内容', async t => {
+  const h = harness(t)
+  mkdirSync(h.reportDir, { recursive: true })
+  writeFileSync(join(h.reportDir, '2026-12-16.md'), `## 动手记录\n\n- 评论「${fullText}」：已发（已回读确认）\n- 评论「${t40}另一个结尾」：已发（已回读确认）\n`)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40)
+  assert.equal(h.reg.status().fullText.waiting, 1)
+})
+
+test('全文：等了很久还是没有全文——不再找，并在状态里如实列出来', async t => {
+  const h = harness(t, { config: { fullTextRetryMs: 60_000 } })
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  h.advance(61_000)
+  await h.reg.scan()
+  const st = h.reg.status()
+  assert.equal(st.fullText.waiting, 0)
+  assert.equal(st.fullText.gaveUp, 1)
+  assert.deepEqual(st.fullText.texts, [t40])
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40, '放弃之后不再改这一行')
+})
+
+test('全文：不满 40 个字的纯文本评论本来就是完整的，不会去找全文', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', '这条不到四十个字，是完整的'))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], '这条不到四十个字，是完整的')
+  assert.equal(h.reg.status().fullText.waiting, 0)
+  assert.equal(h.reg.status().recent[0].complete, true)
+})
+
+test('capture：只记发成功的 dy_comment / dy_run，别的工具调用只计数；dy_run 从 actions 里取全文', async t => {
+  const h = harness(t)
+  assert.equal(h.reg.capture({ name: 'dy_like', arguments: {} }, { value: { ok: true, text: fullText }, isError: false }), 0)
+  assert.equal(h.reg.capture({ name: 'dy_comment', arguments: { aweme_id: '7001' } }, { value: { ok: true, blocked: true, hint: '闸门关着', text: fullText }, isError: false }), 0)
+  assert.equal(h.reg.capture({ name: 'dy_comment', arguments: { aweme_id: '7001' } }, { value: { ok: true, text: fullText }, isError: true }), 0)
+  assert.equal(h.reg.status().toolResultsSeen, 3)
+  assert.deepEqual(h.reg.status().lastToolResult, { name: 'dy_comment', isError: true, hasValue: true, argumentKeys: ['aweme_id'] })
+  const n = h.reg.capture({ name: 'dy_run', arguments: {} }, { value: { ok: true, actions: [`评论「${fullText}」：已发（已回读确认）`] }, isError: false })
+  assert.equal(n, 1)
+  assert.deepEqual(state(h).captures.map(c => [c.awemeId, c.text]), [['', fullText]], '状态文件里只有这一条：前面三个不算数的都没存')
+})
+
+test('capture：状态文件写不进去也不让工具调用受影响，只在日志里报', t => {
+  const h = harness(t)
+  // 把状态文件所在的位置换成同名文件，让保存失败
+  rmSync(h.dir, { recursive: true, force: true })
+  writeFileSync(h.dir, '占位')
+  assert.throws(() => state(h)) // 此时状态文件已经读不到，只是确认夹具生效
+  assert.equal(h.reg.capture(...dyCommentResult('7001', fullText)), 0, '保存失败时返回 0，不抛')
+  assert.ok(h.logs.some(l => l.includes('没能记进状态文件')), '日志里说明没能记下来（措辞里有「没能」，会被当成警告记）')
+  rmSync(h.dir, { recursive: true, force: true })
+})
+
+test('状态文件里的全文记录：坏条目会被丢掉，好条目保留', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dy-state-'))
+  try {
+    const file = join(dir, 'state.json')
+    writeFileSync(file, JSON.stringify({ version: 1, records: {}, captures: [{ at: 1, awemeId: '7001', text: '好的' }, null, { text: 123 }, { at: 'x', text: '另一条好的' }] }))
+    const { state: loaded } = createStateStore(file).loadResult()
+    assert.deepEqual(loaded.captures, [{ at: 1, awemeId: '7001', day: '', text: '好的' }, { at: 0, awemeId: '', day: '', text: '另一条好的' }])
+    assert.deepEqual(createStateStore(join(dir, 'none.json')).load().captures, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('全文：抖音插件截到第 40 个字符恰好是空格——读账本去空白后只剩 39 个，也要去找全文', async t => {
+  const h = harness(t)
+  const raw = `${t40.slice(0, 39)} ` // 账本里是 40 个字符，最后一个是空格
+  const whole = `${raw.trim()}系统广告多、开机慢。`
+  h.writeLedger(plainLedger('7001', raw))
+  h.reg.capture(...dyCommentResult('7001', whole))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], whole)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+})
+
+test('全文：评论正好 40 个字、本来就完整——同视频有一字不差的记录就确认完整，不会等到「找不到全文」', async t => {
+  const h = harness(t, { config: { fullTextRetryMs: 60_000 } })
+  h.writeLedger(plainLedger('7001', t40))
+  h.reg.capture(...dyCommentResult('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+  h.advance(61_000)
+  await h.reg.scan()
+  assert.equal(h.reg.status().fullText.gaveUp, 0)
+  assert.equal(h.reg.status().recent[0].complete, true)
+})
+
+test('全文：回复别人的评论不进候选——同一视频的纯文本评论不会被没发出去的长文接错', async t => {
+  const h = harness(t)
+  const prefix = 'model'.repeat(8) // 正好 40 个字符
+  assert.equal(prefix.length, 40)
+  h.writeLedger(plainLedger('7001', prefix))
+  assert.equal(h.reg.capture(...dyCommentResult('7001', `${prefix}RGB串色还没解决`, { reply_cid: 'c1' })), 0, '回复别人的评论不记')
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], prefix, '没有被回复的长文接上')
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  assert.deepEqual(state(h).captures, [])
+})
+
+test('全文：日报候选只认账本条目那一天——昨天日报里开头相同的那条不会被接上，今天的才会', async t => {
+  const h = harness(t)
+  mkdirSync(h.reportDir, { recursive: true })
+  writeFileSync(join(h.reportDir, '2026-12-15.md'), `## 动手记录\n\n- 评论「${t40}昨天的后半句」：已发（已回读确认）\n`)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40)
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  writeFileSync(join(h.reportDir, '2026-12-16.md'), `## 动手记录\n\n- 评论「${fullText}」：已发（已回读确认）\n`)
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText)
+  assert.equal(h.reg.status().fullText.waiting, 0)
+})
+
+test('全文：改表格一直失败——状态里看得到失败条数和原因，不会一直显示成「在等全文」', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  h.fake.failUpdateFor.add([...h.fake.records.keys()][0])
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  await h.reg.scan()
+  h.advance(1000)
+  await h.reg.scan()
+  const st = h.reg.status()
+  assert.equal(st.fullText.failed, 1)
+  assert.match(st.fullText.errors[0], /1254040/)
+  assert.match(st.lastError, /1254040/, '对外报错口径与补姓名那条路一致')
+  assert.match(nextStep(st), /完整正文已经拿到，但改表格里那一行时飞书报错/)
+})
+
+test('全文：只有补全待做、而本机凭证库读不了时——不每轮刷一条「没能写表」日志', async t => {
+  let broken = false
+  const h = harness(t, { resolveSecret: async () => { if (broken) throw new Error('EACCES'); return 'secret-1' } })
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  broken = true
+  h.logs.length = 0
+  await h.reg.scan()
+  await h.reg.scan()
+  assert.equal(h.logs.filter(l => l.includes('这一轮没能写表')).length, 0)
+  assert.equal(h.reg.status().blocked, 'secret-error')
+  assert.equal(h.reg.status().fullText.waiting, 1)
+})
+
+test('全文：试运行时日志里写的是本来会写进去的全文', async t => {
+  const h = harness(t, { config: { dryRun: true } })
+  h.writeLedger(plainLedger('7001', t40))
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  await h.reg.scan()
+  assert.ok(h.logs.some(l => l.includes('本应登记') && l.includes(fullText)))
+})
+
+test('全文记录：用同一份状态文件重建插件后还在，照样能把评论补成全文', async t => {
+  const h = harness(t)
+  h.reg.capture(...dyCommentResult('7001', fullText))
+  h.writeLedger(plainLedger('7001', t40))
+  const fake2 = fakeClient()
+  const reg2 = createRegistry({
+    config: normalizeConfig({ appId: 'cli_test', operatorName: '张三', tableId: TABLE, pollSeconds: 3600 }),
+    stateFile: h.stateFile,
+    ledgerFile: h.ledgerFile,
+    reportDir: h.reportDir,
+    createClient: async () => fake2,
+    resolveSecret: async () => 'secret-1',
+    now: () => 1_700_000_000_000,
+  })
+  await reg2.scan()
+  assert.equal([...fake2.records.values()][0]['评论内容'], fullText)
+  await reg2.stop()
+})
+
+test('全文记录最多留 300 条，旧的先丢', async t => {
+  const h = harness(t)
+  for (let i = 0; i < 305; i += 1) h.reg.capture(...dyCommentResult(`700${i}`, `第${i}条评论的完整正文`))
+  const captures = state(h).captures
+  assert.equal(captures.length, 300)
+  assert.equal(captures.at(-1).text, '第304条评论的完整正文')
+  assert.equal(captures[0].text, '第5条评论的完整正文')
+})
+
+test('日报读不出来时不缓存空结果、并记一条带原因的日志；之后能读了就能用上', async t => {
+  const h = harness(t)
+  mkdirSync(h.reportDir, { recursive: true })
+  const file = join(h.reportDir, '2026-12-16.md')
+  mkdirSync(file) // 是个目录：读它会失败
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], t40)
+  assert.ok(h.logs.some(l => l.includes('日报') && l.includes('读')), '日志里说明日报读不出来')
+  rmSync(file, { recursive: true })
+  writeFileSync(file, `## 动手记录\n\n- 评论「${fullText}」：已发（已回读确认）\n`)
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], fullText)
+})
+
+test('全文记录：跑一轮（dy_run）的候选带着日期，重启后也在——不会把别的日子的那条接到开头相同的评论上', async t => {
+  const h = harness(t)
+  h.reg.capture({ name: 'dy_run', arguments: {} }, { value: { ok: true, actions: [`评论「${t40}别的日子的后半句」：已发（已回读确认）`] }, isError: false })
+  const captureDay = state(h).captures[0].day
+  assert.match(captureDay, /^\d{4}-\d{2}-\d{2}$/, '记下的时候就带日期')
+  assert.notEqual(captureDay, '2026-12-16', '夹具里账本条目的日期是 2026-12-16，与这份候选不是同一天')
+  h.writeLedger(plainLedger('7001', t40))
+  const fake2 = fakeClient()
+  const reg2 = createRegistry({
+    config: normalizeConfig({ appId: 'cli_test', operatorName: '张三', tableId: TABLE, pollSeconds: 3600 }),
+    stateFile: h.stateFile, ledgerFile: h.ledgerFile, reportDir: h.reportDir,
+    createClient: async () => fake2, resolveSecret: async () => 'secret-1', now: () => 1_700_000_000_000,
+  })
+  await reg2.scan()
+  assert.equal([...fake2.records.values()][0]['评论内容'], t40, '重启后日期还在：不是同一天的候选不被接上')
+  assert.equal(reg2.status().fullText.waiting, 1)
+  await reg2.stop()
+})
+
+test('全文：只有补全待做、而读表格字段失败时——同样不每轮刷「没能写表」日志', async t => {
+  const h = harness(t)
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(h.reg.status().fullText.waiting, 1)
+  h.logs.length = 0
+  h.advance(601_000) // 表格字段缓存 10 分钟，过了缓存会重新去读
+  h.fake.fieldsFailNext = authFailed()
+  await h.reg.scan()
+  assert.equal(h.fake.calls.filter(c => c[0] === 'listFields').length, 2, '这一轮确实重新读了字段')
+  assert.equal(h.logs.filter(l => l.includes('这一轮没能写表')).length, 0)
+  assert.equal(h.reg.status().fullText.waiting, 1)
+})
+
+test('全文：日报读失败的日志同一个文件同一个原因只记一次，且按警告记', async t => {
+  const h = harness(t)
+  mkdirSync(h.reportDir, { recursive: true })
+  mkdirSync(join(h.reportDir, '2026-12-16.md'))
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  await h.reg.scan()
+  await h.reg.scan()
+  const reported = h.logs.filter(l => l.includes('2026-12-16.md'))
+  assert.equal(reported.length, 1, '三轮只报一次')
+  assert.match(reported[0], /读取抖音插件的日报失败/, '措辞里有「失败」，会被当成警告记')
+})
+
+test('全文：放弃找全文后，提示词只提醒最近 7 天；补全成功后记录上不留临时字段', async t => {
+  const h = harness(t, { config: { fullTextRetryMs: 60_000 } })
+  h.writeLedger(plainLedger('7001', t40))
+  await h.reg.scan()
+  assert.equal(h.reg.promptState().incomplete, 0, '还在找的时候不算')
+  assert.equal(state(h).records['plain|7001|2026-12-16'].day, '2026-12-16')
+  h.advance(61_000)
+  await h.reg.scan()
+  assert.equal(h.reg.status().fullText.gaveUp, 1)
+  assert.equal(h.reg.promptState().incomplete, 1, '刚放弃：提醒模型')
+  assert.match(promptTextOf(h), /只有前 40 个字/)
+  h.advance(8 * 86_400_000)
+  await h.reg.scan()
+  assert.equal(h.reg.status().fullText.gaveUp, 1, '状态里照常列着')
+  assert.equal(h.reg.promptState().incomplete, 0, '过了 7 天不再提醒')
+  const h2 = harness(t)
+  h2.writeLedger(plainLedger('7002', t40))
+  await h2.reg.scan()
+  h2.reg.capture(...dyCommentResult('7002', fullText))
+  await h2.reg.scan()
+  const done = state(h2).records['plain|7002|2026-12-16']
+  assert.equal('day' in done, false)
+  assert.equal('needFullText' in done, false)
 })

@@ -99,3 +99,14 @@ test('「写不进表格」的原因不同，提示词的说法也不同，不�
   assert.match(flaky, /自动重试/)
   assert.doesNotMatch(flaky, /项目负责人/)
 })
+
+test('有评论表格里只有前 40 个字、又找不到全文时，让模型在与用户实时对话时告知一次', async () => {
+  const { promptText } = await import('../lib/prompt.js')
+  const fine = { operatorName: '张三', nameRequired: true, ready: true, blocked: '', problem: null }
+  const text = promptText({ ...fine, incomplete: 2 })
+  assert.match(text, /现在有 2 条评论在表格里只有前 40 个字/)
+  assert.match(text, /抖音插件/)
+  assert.match(text, /实时对话时把这件事告诉用户一次/)
+  assert.doesNotMatch(promptText({ ...fine, incomplete: 0 }), /只有前 40 个字/)
+  assert.doesNotMatch(promptText({ ...fine }), /只有前 40 个字/)
+})

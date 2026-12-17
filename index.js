@@ -10,6 +10,7 @@
  *
  * 这个文件只负责把宿主的东西拼起来；流程在 lib/service.js，接在线路在 lib/wire.js，纯逻辑都在 lib/ 下并可单测。
  */
+import { dirname, join } from 'node:path'
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { dshPath, expandHomePath } from '@deepseek-ai/dsh-home-paths'
@@ -58,6 +59,7 @@ export const Config = Schema.object({
   ledgerFile: Schema.string().default('').description('抖音插件账本 ledger.json 的路径；留空用 ~/.dsh/douyin-duty/ledger.json。'),
   stateFile: Schema.string().default('').description('本插件状态文件的路径；留空用 ~/.dsh/data/douyin-comment-registry/state.json。'),
   pollSeconds: Schema.number().min(1).max(3600).default(DEFAULTS.pollSeconds).description('多久读一次账本（秒）。'),
+  fullTextRetryMs: Schema.number().min(0).max(7 * 86_400_000).default(DEFAULTS.fullTextRetryMs).description('评论在账本里只有前 40 个字时，写进表格后还找多久它的完整正文（毫秒）。'),
   timeoutMs: Schema.number().min(1000).max(120000).default(DEFAULTS.timeoutMs).description('调飞书接口的超时（毫秒）。'),
   retry: Schema.object({
     maxAttempts: Schema.number().min(1).max(100).default(DEFAULTS.retry.maxAttempts).description('可重试错误连续失败几次后改为慢重试。'),
@@ -86,6 +88,8 @@ export function apply(ctx, rawConfig) {
     config,
     stateFile: config.stateFile,
     ledgerFile: config.ledgerFile,
+    // 抖音插件把日报写在家目录的 out/ 下，账本也在家目录里
+    reportDir: join(dirname(config.ledgerFile), 'out'),
     createClient: async ({ appId, appSecret }) =>
       createFeishuClient({
         appId,

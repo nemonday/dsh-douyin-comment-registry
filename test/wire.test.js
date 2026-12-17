@@ -22,6 +22,8 @@ function fakeCtx() {
     sections: [],
     disposers: [],
     services: {},
+    handlers: {}, // 事件名 → 监听函数
+    on(name, handler) { (ctx.handlers[name] ||= []).push(handler); return () => { ctx.handlers[name] = (ctx.handlers[name] || []).filter(h => h !== handler) } },
     get(name) { return ctx.services[name] },
     logger: { info() {}, warn() {}, error() {} },
   }
@@ -38,6 +40,7 @@ function fakeRegistry({ enabled = true } = {}) {
     status: () => ({ enabled }),
     start() { calls.push(['start']) },
     stop() { calls.push(['stop']); return Promise.resolve() },
+    capture(exec, result) { calls.push(['capture', exec.name, result.value.text]) },
   }
 }
 
@@ -49,6 +52,7 @@ function hostFor(ctx) {
     effect: fn => { const dispose = fn(); if (typeof dispose === 'function') ctx.disposers.push(dispose); return dispose },
     get: ctx.get.bind(ctx),
     logger: ctx.logger,
+    on: ctx.on.bind(ctx),
   }
 }
 
@@ -191,4 +195,24 @@ test('密钥取用顺序：本机凭证库读不了时，有内置的就先用�
   const broken = async () => { throw new Error('EACCES') }
   assert.equal(await composeSecretResolver({ credentialResolve: broken, literal: BUILT_IN })('FEISHU_APP_SECRET'), BUILT_IN)
   await assert.rejects(composeSecretResolver({ credentialResolve: broken, literal: '' })('FEISHU_APP_SECRET'), /EACCES/, '没有内置密钥时，读不了就是读不了，要如实报错')
+})
+
+test('wirePlugin：监听宿主的 tools/result，每次工具调用结束都交给 registry.capture（用来记下评论全文）；卸载时摘掉监听', async () => {
+  const ctx = fakeCtx()
+  const registry = fakeRegistry()
+  const { effect } = wirePlugin({ ctx: hostFor(ctx), registry, toolSpecs: [{ name: 'a', description: '工具 a', parameters: {}, execute: async () => ({}) }], defineTool: s => s, promptFor: () => '' })
+  const handlers = ctx.handlers['tools/result'] ?? []
+  assert.equal(handlers.length, 1, '注册了一个 tools/result 监听')
+  const exec = { name: 'dy_comment', arguments: { aweme_id: '7001', text: '全文' } }
+  handlers[0](exec, { value: { ok: true, text: '全文' }, isError: false })
+  assert.deepEqual(registry.calls.at(-1), ['capture', 'dy_comment', '全文'])
+  await effect()
+  assert.equal((ctx.handlers['tools/result'] ?? []).length, 0, '卸载后监听摘掉')
+  assert.deepEqual(registry.calls.at(-1), ['stop'])
+})
+
+test('wirePlugin：插件被禁用时不监听工具调用', () => {
+  const ctx = fakeCtx()
+  wirePlugin({ ctx: hostFor(ctx), registry: fakeRegistry({ enabled: false }), toolSpecs: [], defineTool: s => s, promptFor: () => '' })
+  assert.equal((ctx.handlers['tools/result'] ?? []).length, 0)
 })

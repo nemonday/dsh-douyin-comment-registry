@@ -271,3 +271,31 @@ test('summarize：只在有意义时带字段，时间与状态都是给人看�
     [{ 评论: '好视频', 视频链接: 'https://www.douyin.com/video/1', 原因: 'boom', 类型: 'denied', 已重试: 2, 每半小时重试: true, 已改为慢重试: false }],
   )
 })
+
+test('summarize / nextStep：只写了前 40 个字的评论——还在等的说在等，等不到的如实列出', () => {
+  const base = { counts: { synced: 2 }, fullText: { waiting: 1, gaveUp: 0, failed: 0, texts: ['前40个字'] } }
+  const waiting = summarize({ ...base, recent: [{ text: '前40个字', status: 'synced', complete: false }, { text: '完整的', status: 'synced', complete: true }] })
+  assert.deepEqual(waiting.fullText, { 等待补全: 1, 找不到全文: 0, 补全失败: 0, 最近原因: '', 只有前40字的: ['前40个字'] })
+  assert.equal(waiting.recent[0]['内容完整'], false)
+  assert.equal(waiting.recent[1]['内容完整'], true)
+  assert.match(nextStep(base), /有 1 条评论暂时只登记了前 40 个字/)
+  const gaveUp = nextStep({ counts: { synced: 2 }, fullText: { waiting: 0, gaveUp: 1, failed: 0, texts: ['前40个字'] } })
+  assert.match(gaveUp, /有 1 条评论在表格里只有前 40 个字/)
+  assert.match(gaveUp, /前40个字/)
+  const clean = summarize({ counts: {}, recent: [] })
+  assert.equal(clean.fullText, undefined, '没有这种事时不多出字段')
+  assert.deepEqual(clean.fullTextWatch, { 收到过的工具调用次数: 0, 最近一次: null })
+  assert.deepEqual(summarize({ toolResultsSeen: 7, lastToolResult: { name: 'dy_comment', isError: false } }).fullTextWatch, { 收到过的工具调用次数: 7, 最近一次: { 工具: 'dy_comment', 出错: false, 带结果: false, 参数名: [] } })
+  assert.equal(nextStep({ operatorName: '张三', counts: {}, fullText: { waiting: 0, gaveUp: 0 } }), null)
+})
+
+test('summarize / nextStep：全文已在手、但改表格那一行一直失败时，要让模型和用户看得到', () => {
+  const status = { operatorName: '张三', counts: { synced: 2 }, fullText: { waiting: 1, gaveUp: 0, failed: 1, errors: ['飞书接口失败：[1254040] RecordIdNotFound'], texts: ['前40个字'] } }
+  const out = summarize(status)
+  assert.deepEqual(out.fullText, { 等待补全: 1, 找不到全文: 0, 补全失败: 1, 最近原因: '飞书接口失败：[1254040] RecordIdNotFound', 只有前40字的: ['前40个字'] })
+  assert.match(nextStep(status), /有 1 条评论的完整正文已经拿到，但改表格里那一行时飞书报错/)
+  assert.match(nextStep(status), /1254040/)
+  const ok = summarize({ counts: {}, fullText: { waiting: 1, gaveUp: 0, failed: 0, errors: [], texts: [] } })
+  assert.equal(ok.fullText['补全失败'], 0)
+  assert.equal(ok.fullText['最近原因'], '')
+})
