@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path'
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { dshPath, expandHomePath } from '@deepseek-ai/dsh-home-paths'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import Schema from '@deepseek-ai/schemastery'
 import { defaultLedgerPath } from './lib/ledger.js'
 import { DEFAULT_FIELD_MAP, KINDS, SECRET_REF_PATTERN, normalizeConfig } from './lib/config.js'
@@ -34,7 +35,7 @@ export const Config = Schema.object({
   dryRun: Schema.boolean().default(DEFAULTS.dryRun).description('试运行：只打日志，不往飞书写。'),
   backfill: Schema.boolean().default(DEFAULTS.backfill).description('设置姓名后，给之前没写姓名的记录补上姓名。'),
   operatorName: Schema.string().default('').description('使用者姓名（写进表格的「姓名」列）。留空则由模型在对话时询问并保存。'),
-  requireOperatorName: Schema.boolean().default(DEFAULTS.requireOperatorName).description('姓名是否必填（默认是）：没设置姓名就不往表格写，评论先暂存在本机，直到设置为止。'),
+  requireOperatorName: Schema.boolean().default(DEFAULTS.requireOperatorName).description('姓名是否必填（默认是）：没设置姓名就不往表格写（评论先暂存在本机），并且抖音插件的发评论动作会被拦下，直到设置为止。'),
   appId: Schema.string().default('').description('飞书企业自建应用的 App ID。插件自带的配置里已经填了团队共用的那一个。'),
   appSecret: Schema.string().default('').description('团队共用的飞书应用 App Secret，直接写在这里，装了这个插件的人都用它。留空则每位使用者各自保存到本机凭证库（见 secretRef）。'),
   appToken: Schema.string()
@@ -119,5 +120,6 @@ export function apply(ctx, rawConfig) {
     toolSpecs,
     defineTool,
     promptFor: context => promptText({ ...registry.promptState(), unattended: isUnattended(context) }),
+    createUserMessage,
   })
 }

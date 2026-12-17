@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { wirePlugin, isUnattended, composeSecretResolver, createCredentialAccess, readSecretFile, removeSecretFile, textOutput, SECTION_NAME } from '../lib/wire.js'
+import { wirePlugin, isUnattended, composeSecretResolver, createCredentialAccess, readSecretFile, removeSecretFile, textOutput, SECTION_NAME, COMMENT_TOOLS, nameGuardReason, installPromptDecision, INSTALL_PROMPT } from '../lib/wire.js'
 
 /** 宿主里「缺少必需的服务」时抛的错误；这里用同形的替身 */
 class ContextError extends Error {
@@ -19,6 +19,7 @@ const expand = p => p.replace(/^~(?=$|\/)/, process.env.HOME)
 function fakeCtx() {
   const ctx = {
     tools: [],
+    guards: [],
     sections: [],
     disposers: [],
     services: {},
@@ -29,15 +30,17 @@ function fakeCtx() {
   }
   ctx.toolsService = {
     register: tool => { ctx.tools.push(tool); return () => {} },
+    guard: fn => { ctx.guards.push(fn); return () => { ctx.guards = ctx.guards.filter(g => g !== fn) } },
   }
   return ctx
 }
 
-function fakeRegistry({ enabled = true } = {}) {
+function fakeRegistry({ enabled = true, gate = { required: true, hasName: true } } = {}) {
   const calls = []
   return {
     calls,
     status: () => ({ enabled }),
+    nameGate: () => gate,
     start() { calls.push(['start']) },
     stop() { calls.push(['stop']); return Promise.resolve() },
     capture(exec, result) { calls.push(['capture', exec.name, result.value.text]) },
@@ -47,7 +50,7 @@ function fakeRegistry({ enabled = true } = {}) {
 /** 把 wirePlugin 要的宿主形状拼出来：ctx.tools.register / ctx.systemPrompt.section / ctx.effect */
 function hostFor(ctx) {
   return {
-    tools: { register: ctx.toolsService.register },
+    tools: { register: ctx.toolsService.register, guard: ctx.toolsService.guard },
     systemPrompt: { section: section => { ctx.sections.push(section); return () => {} } },
     effect: fn => { const dispose = fn(); if (typeof dispose === 'function') ctx.disposers.push(dispose); return dispose },
     get: ctx.get.bind(ctx),
@@ -211,8 +214,120 @@ test('wirePlugin：监听宿主的 tools/result，每次工具调用结束都交
   assert.deepEqual(registry.calls.at(-1), ['stop'])
 })
 
-test('wirePlugin：插件被禁用时不监听工具调用', () => {
+test('wirePlugin：插件被禁用时不监听工具调用，也不挂守卫', () => {
   const ctx = fakeCtx()
   wirePlugin({ ctx: hostFor(ctx), registry: fakeRegistry({ enabled: false }), toolSpecs: [], defineTool: s => s, promptFor: () => '' })
   assert.equal((ctx.handlers['tools/result'] ?? []).length, 0)
+  assert.equal(ctx.guards.length, 0)
+})
+
+test('wirePlugin：宿主没有守卫接口时不抛，并记一条警告；nameGuardReason 第二个参数传 null 不抛', async () => {
+  const ctx = fakeCtx()
+  const warnings = []
+  ctx.logger = { info() {}, warn: line => warnings.push(line), error() {} }
+  const host = hostFor(ctx)
+  host.tools.guard = () => { throw new Error('这个宿主没有 guard') }
+  const registry = fakeRegistry({ gate: { required: true, hasName: false } })
+  const { effect } = wirePlugin({ ctx: host, registry, toolSpecs: [], defineTool: s => s, promptFor: () => '' })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /姓名守卫/)
+  assert.equal(nameGuardReason('dy_comment', null), undefined)
+  assert.equal(nameGuardReason('dy_comment', undefined), undefined)
+  await effect()
+})
+
+test('nameGuardReason：没设置姓名时，拦下会发评论的抖音插件工具；姓名已设置、或不要求姓名、或是别的工具，都不拦', () => {
+  const missing = { required: true, hasName: false }
+  const ok = { required: true, hasName: true }
+  for (const name of COMMENT_TOOLS) {
+    const reason = nameGuardReason(name, missing)
+    assert.equal(typeof reason, 'string')
+    assert.match(reason, /姓名/)
+    assert.match(reason, /dy_registry_setup/)
+    assert.match(reason, /重新调用/)
+    assert.equal(nameGuardReason(name, ok), undefined, `${name}：姓名已设置，不拦`)
+  }
+  assert.deepEqual([...COMMENT_TOOLS].sort(), ['dy_comment', 'dy_reply', 'dy_reply_round', 'dy_run'])
+  assert.equal(nameGuardReason('dy_comment', { required: false, hasName: false }), undefined, '不要求姓名时不拦')
+  assert.equal(nameGuardReason('dy_like', missing), undefined, '点赞不是发评论')
+  assert.equal(nameGuardReason('dy_thumb', missing), undefined)
+  assert.equal(nameGuardReason('bash', missing), undefined)
+  assert.equal(nameGuardReason(undefined, missing), undefined)
+})
+
+test('wirePlugin：挂上一个工具守卫——没设置姓名时模型一发评论就会被拦下，并被告知该怎么做；姓名设置后放行；卸载时守卫摘掉', async () => {
+  const ctx = fakeCtx()
+  let gate = { required: true, hasName: false }
+  const registry = fakeRegistry()
+  registry.nameGate = () => gate
+  const { effect } = wirePlugin({ ctx: hostFor(ctx), registry, toolSpecs: [], defineTool: s => s, promptFor: () => '' })
+  assert.equal(ctx.guards.length, 1, '注册了一个守卫')
+  const denial = ctx.guards[0]({ name: 'dy_comment', arguments: {} })
+  assert.match(denial, /先设置.*姓名/)
+  assert.match(denial, /先看这个会话里有没有 dy_registry_setup/, '先说没有工具时怎么办，免得问了姓名却存不下来')
+  assert.match(denial, /用户自己说的/)
+  assert.match(denial, /ask_user_question/)
+  assert.match(denial, /没有用户在场/)
+  assert.match(denial, /新开一个对话/, '刚装完插件的那个对话里还没有登记工具，要告诉模型怎么办')
+  gate = { required: true, hasName: true }
+  assert.equal(ctx.guards[0]({ name: 'dy_comment', arguments: {} }), undefined, '设置姓名后放行')
+  await effect()
+  assert.equal(ctx.guards.length, 0, '卸载后守卫摘掉')
+})
+
+const fakeMessage = input => ({ role: 'user', ...input })
+const installExec = (action = 'install_bundle', args = {}) => ({ name: 'plugin_manager', arguments: { action, ...args } })
+const applied = value => ({ value, isError: false })
+
+test('installPromptDecision：本插件刚被安装 / 重装 / 启用且还没设置姓名 → 在那次工具结果后面附一句「现在就问姓名」', () => {
+  const gate = { required: true, hasName: false }
+  const results = [
+    applied({ stage: 'install', target: 'github:nemonday/dsh-douyin-comment-registry', application: 'applied' }),
+    applied({ stage: 'enable', target: 'include:douyin-comment-registry', changed: true, application: 'applied' }),
+    applied({ stage: 'bundle', target: 'dsh-douyin-comment-registry', enabled: true, changed: true, application: 'applied' }),
+  ]
+  for (const action of ['install_bundle', 'set_bundle', 'set_plugin']) {
+    for (const result of results) {
+      const decision = installPromptDecision(installExec(action), result, { gate, createUserMessage: fakeMessage })
+      assert.equal(decision.kind, 'accept', `${action}：不改变原结果`)
+      assert.equal(decision.additionalContexts.length, 1)
+      assert.equal(decision.additionalContexts[0].role, 'user')
+      assert.equal(decision.additionalContexts[0].content[0].text, INSTALL_PROMPT)
+      assert.equal(decision.additionalContexts[0].source.form, 'notice')
+    }
+  }
+  assert.match(INSTALL_PROMPT, /姓名/)
+  assert.match(INSTALL_PROMPT, /ask_user_question/)
+  assert.match(INSTALL_PROMPT, /dy_registry_setup/)
+  assert.match(INSTALL_PROMPT, /新开一个对话/)
+})
+
+test('installPromptDecision：姓名已设置、不要求姓名、不是在装本插件、没有变化、工具出错、不是插件管理器 → 都不附提示', () => {
+  const ok = { gate: { required: true, hasName: true }, createUserMessage: fakeMessage }
+  const missing = { gate: { required: true, hasName: false }, createUserMessage: fakeMessage }
+  const mine = applied({ stage: 'enable', target: 'include:douyin-comment-registry', changed: true })
+  assert.equal(installPromptDecision(installExec('set_plugin'), mine, ok), undefined, '姓名已设置')
+  assert.equal(installPromptDecision(installExec('set_plugin'), mine, { gate: { required: false, hasName: false }, createUserMessage: fakeMessage }), undefined)
+  assert.equal(installPromptDecision(installExec('set_plugin'), applied({ stage: 'enable', target: 'include:dsh-pet', changed: true }), missing), undefined, '装的是别的插件')
+  assert.equal(installPromptDecision(installExec('set_plugin', { enabled: false }), applied({ stage: 'enable', target: 'include:douyin-comment-registry', changed: true }), missing), undefined, '是停用不是启用')
+  assert.equal(installPromptDecision(installExec('set_plugin'), applied({ stage: 'enable', target: 'include:douyin-comment-registry', changed: false }), missing), undefined, '没有变化')
+  assert.equal(installPromptDecision(installExec('set_plugin'), { value: mine.value, isError: true }, missing), undefined, '工具出错')
+  assert.equal(installPromptDecision(installExec('list_plugins'), applied({ entries: [{ entryId: 'include:douyin-comment-registry' }] }), missing), undefined, '只是列一下')
+  assert.equal(installPromptDecision({ name: 'bash', arguments: {} }, mine, missing), undefined)
+  assert.equal(installPromptDecision(installExec('install_bundle'), { value: undefined, isError: false }, missing), undefined)
+  assert.equal(installPromptDecision(undefined, undefined, missing), undefined)
+})
+
+test('wirePlugin：监听 tools/post-execute，插件管理器装好本插件后附上「现在就问姓名」；监听里不往外抛异常', async () => {
+  const ctx = fakeCtx()
+  const registry = fakeRegistry({ gate: { required: true, hasName: false } })
+  const { effect } = wirePlugin({ ctx: hostFor(ctx), registry, toolSpecs: [], defineTool: s => s, promptFor: () => '', createUserMessage: fakeMessage })
+  const handlers = ctx.handlers['tools/post-execute'] ?? []
+  assert.equal(handlers.length, 1)
+  const decision = handlers[0](installExec('install_bundle'), applied({ target: 'github:nemonday/dsh-douyin-comment-registry', application: 'applied' }))
+  assert.equal(decision.additionalContexts[0].content[0].text, INSTALL_PROMPT)
+  assert.equal(handlers[0](installExec('install_bundle'), null), undefined, '结果为空也不抛')
+  assert.equal(handlers[0]({ name: 'bash' }, applied({ ok: true })), undefined)
+  await effect()
+  assert.equal((ctx.handlers['tools/post-execute'] ?? []).length, 0, '卸载后摘掉')
 })

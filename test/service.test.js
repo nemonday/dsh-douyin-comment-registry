@@ -757,6 +757,15 @@ test('capture：状态文件写不进去也不让工具调用受影响，只在�
   rmSync(h.dir, { recursive: true, force: true })
 })
 
+test('nameGate：要求姓名且还没设置时「关闸」；设置了就开；不要求姓名时一直是开的', async t => {
+  const h = harness(t, { config: { operatorName: '' } })
+  assert.deepEqual(h.reg.nameGate(), { required: true, hasName: false })
+  await h.reg.setOperatorName('张三')
+  assert.deepEqual(h.reg.nameGate(), { required: true, hasName: true })
+  const lax = harness(t, { config: { operatorName: '', requireOperatorName: false } })
+  assert.deepEqual(lax.reg.nameGate(), { required: false, hasName: false })
+})
+
 test('状态文件里的全文记录：坏条目会被丢掉，好条目保留', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dy-state-'))
   try {

@@ -19,6 +19,7 @@ const stubs = {
   `,
   '@deepseek-ai/dsh-credentials': 'export const credentialRef = name => name\n',
   '@deepseek-ai/dsh-home-paths': 'export const dshPath = (...parts) => parts.join("/")\nexport const expandHomePath = p => p\n',
+  '@deepseek-ai/dsh-llm': 'export const createUserMessage = input => Object.freeze({ id: "m-test", ...input, role: "user" })\n',
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -41,8 +42,12 @@ function fakeCtx() {
     on(name, handler) { (ctx.handlers[name] ||= []).push(handler); return () => { ctx.handlers[name] = (ctx.handlers[name] || []).filter(h => h !== handler) } },
     logger: { info() {}, warn() {}, error() {} },
   }
+  ctx.guards = []
   ctx.host = {
-    tools: { register: tool => { ctx.tools.push(tool); return () => {} } },
+    tools: {
+      register: tool => { ctx.tools.push(tool); return () => {} },
+      guard: fn => { ctx.guards.push(fn); return () => { ctx.guards = ctx.guards.filter(g => g !== fn) } },
+    },
     systemPrompt: { section: section => { ctx.sections.push(section); return () => {} } },
     effect: fn => { const dispose = fn(); if (typeof dispose === 'function') ctx.disposers.push(dispose); return dispose },
     get: () => undefined, // 测试环境里没有凭证服务等宿主服务
@@ -87,6 +92,18 @@ test('index.js：真的加载一次、调一次 apply——三个工具注册上
   assert.deepEqual(ctx.tools.map(tool => tool.name).sort(), ['dy_registry_record', 'dy_registry_setup', 'dy_registry_status'])
   assert.equal(ctx.sections.length, 1, '挂了一段系统提示词')
   assert.equal((ctx.handlers['tools/result'] ?? []).length, 1, '注册了对 tools/result 的监听')
+  assert.equal(ctx.guards.length, 1, '挂上了姓名守卫')
+  const denial = ctx.guards[0]({ name: 'dy_comment', arguments: {} })
+  assert.match(denial, /先设置姓名/, '没设置姓名（测试环境里状态文件是新的）：发评论被拦下')
+  assert.equal(ctx.guards[0]({ name: 'dy_like', arguments: {} }), undefined)
+  // 插件管理器刚把本插件装好：在它的结果后面附一句「现在就问姓名」
+  const post = (ctx.handlers['tools/post-execute'] ?? [])[0]
+  assert.equal(typeof post, 'function', '监听了 tools/post-execute')
+  const decision = post({ name: 'plugin_manager', arguments: { action: 'install_bundle' } }, { value: { target: 'github:nemonday/dsh-douyin-comment-registry', application: 'applied' }, isError: false })
+  assert.equal(decision.kind, 'accept')
+  assert.match(decision.additionalContexts[0].content[0].text, /姓名/)
+  assert.equal(decision.additionalContexts[0].role, 'user')
+  assert.doesNotThrow(() => JSON.parse(JSON.stringify(decision.additionalContexts[0])), '附给模型的消息是合法 JSON')
 
   // 测试里不联网（自检会去换令牌）
   const realFetch = globalThis.fetch
@@ -94,6 +111,12 @@ test('index.js：真的加载一次、调一次 apply——三个工具注册上
   t.after(() => { globalThis.fetch = realFetch })
   // 模型发了评论、宿主派发工具结果 → 完整正文记进状态文件
   const full = `${'这期讲得细，'.repeat(10)}完整正文`
+  // 被拦下后，模型用真的 dy_registry_setup 存了姓名 → 守卫放行（走通整条链）
+  const setup = ctx.tools.find(tool => tool.name === 'dy_registry_setup')
+  const saved = await setup.execute({ operatorName: '张三' }, {})
+  assert.equal(saved.ok, true)
+  assert.equal(saved.operatorName, '张三')
+  assert.equal(ctx.guards[0]({ name: 'dy_comment', arguments: {} }), undefined, '设置姓名后放行')
   ctx.handlers['tools/result'][0](
     { name: 'dy_comment', arguments: { aweme_id: 'https://www.douyin.com/video/7001234567890', text: full } },
     { value: { ok: true, text: full }, isError: false },
