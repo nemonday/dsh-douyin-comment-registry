@@ -171,6 +171,9 @@
 npm install     # 装开发依赖（@deepseek-ai/schemastery）
 npm test        # 单元测试（node --test）
 npm run check   # 语法检查
+# 其中 test/cordis.smoke.test.js 会直接加载 DSH 自带的 cordis，用真实的事件实现验证监听的约定；
+# 普通的 node 读不到 DSH 安装包内部，这一条会被跳过。要真正跑到它，用 DSH 自带的 Node 跑：
+ELECTRON_RUN_AS_NODE=1 "<DSH 的可执行文件>" --test --test-force-exit test/*.test.js
 ```
 
 目录：`index.js`（入口）· `lib/wire.js`（宿主接入：工具、提示词、凭证）· `lib/service.js`（登记流程）· `lib/feishu.js`（飞书接口）· `lib/ledger.js`（读抖音账本与归档）· `lib/fulltext.js`（找回评论的完整正文）· `lib/mapper.js`（拼表格字段）· `lib/prompt.js`（系统提示词）· `lib/tools.js`（模型工具）· `lib/state.js`（状态文件）· `lib/config.js`（配置）。
