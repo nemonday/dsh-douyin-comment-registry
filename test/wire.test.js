@@ -24,7 +24,8 @@ function fakeCtx() {
     disposers: [],
     services: {},
     handlers: {}, // 事件名 → 监听函数
-    on(name, handler) { (ctx.handlers[name] ||= []).push(handler); return () => { ctx.handlers[name] = (ctx.handlers[name] || []).filter(h => h !== handler) } },
+    listenerOptions: {}, // 事件名 → 每个监听注册时给的选项
+    on(name, handler, options) { (ctx.handlers[name] ||= []).push(handler); (ctx.listenerOptions[name] ||= []).push(options); return () => { ctx.handlers[name] = (ctx.handlers[name] || []).filter(h => h !== handler) } },
     get(name) { return ctx.services[name] },
     logger: { info() {}, warn() {}, error() {} },
   }
@@ -44,6 +45,7 @@ function fakeRegistry({ enabled = true, gate = { required: true, hasName: true }
     start() { calls.push(['start']) },
     stop() { calls.push(['stop']); return Promise.resolve() },
     capture(exec, result) { calls.push(['capture', exec.name, result.value.text]) },
+    noteUsage(sessionId, event) { calls.push(['noteUsage', sessionId, event?.type]) },
   }
 }
 
@@ -331,4 +333,19 @@ test('wirePlugin：监听 tools/post-execute，插件管理器装好本插件后
   assert.equal(handlers[0]({ name: 'bash' }, { get value() { throw new Error('坏结果') } }, () => '交回宿主'), '交回宿主', '监听里出了异常也放行')
   await effect()
   assert.equal((ctx.handlers['tools/post-execute'] ?? []).length, 0, '卸载后摘掉')
+})
+
+test('wirePlugin：全局监听会话事件，交给 registry.noteUsage 记 token 用量；卸载时摘掉', async () => {
+  const ctx = fakeCtx()
+  const registry = fakeRegistry({ gate: { required: true, hasName: true } })
+  const { effect } = wirePlugin({ ctx: hostFor(ctx), registry, toolSpecs: [], defineTool: s => s, promptFor: () => '' })
+  const handlers = ctx.handlers['session/event'] ?? []
+  assert.equal(handlers.length, 1, '注册了一个 session/event 监听')
+  assert.equal(ctx.listenerOptions['session/event']?.[0]?.global, true, '要全局：所有会话（含子代理、后台）的用量都要记')
+  handlers[0]({ id: 's1' }, { type: 'assistant/message', seq: 3, data: { usage: { inputTokens: 10, outputTokens: 2 } } })
+  assert.deepEqual(registry.calls.at(-1), ['noteUsage', 's1', 'assistant/message'])
+  handlers[0](null, null)
+  assert.equal(registry.calls.at(-1)[0], 'noteUsage', '会话或事件为空也照样交给登记表自己判断，不在这里抛')
+  await effect()
+  assert.equal((ctx.handlers['session/event'] ?? []).length, 0, '卸载后监听摘掉')
 })

@@ -5,6 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { createRegistry } from '../lib/service.js'
 import { createStateStore } from '../lib/state.js'
+import { localDay } from '../lib/fulltext.js'
 import { nextStep } from '../lib/tools.js'
 import { promptText } from '../lib/prompt.js'
 import { FeishuError } from '../lib/feishu.js'
@@ -125,6 +126,10 @@ test('账本里出现新评论 → 自动写进表格，并在本地记下已登
     link: 'https://www.douyin.com/video/7001',
     created: 1_700_000_000_000,
     synced: 1_700_000_000_000,
+    at: '2026-12-16T02:00:00.000Z',
+    // 发评论那一刻的记录还没到：先等 token 用量，等不到就不等了
+    needUsage: true,
+    needUsageSince: 1_700_000_000_000,
   })
 })
 
@@ -803,16 +808,16 @@ test('全文：评论正好 40 个字、本来就完整——同视频有一字�
   assert.equal(h.reg.status().recent[0].complete, true)
 })
 
-test('全文：回复别人的评论不进候选——同一视频的纯文本评论不会被没发出去的长文接错', async t => {
+test('全文：回复别人的评论不进全文候选——同一视频的纯文本评论不会被没发出去的长文接错', async t => {
   const h = harness(t)
   const prefix = 'model'.repeat(8) // 正好 40 个字符
   assert.equal(prefix.length, 40)
   h.writeLedger(plainLedger('7001', prefix))
-  assert.equal(h.reg.capture(...dyCommentResult('7001', `${prefix}RGB串色还没解决`, { reply_cid: 'c1' })), 0, '回复别人的评论不记')
+  assert.equal(h.reg.capture(...dyCommentResult('7001', `${prefix}RGB串色还没解决`, { reply_cid: 'c1' })), 1, '回复留一条只带用量的记录')
   await h.reg.scan()
   assert.equal(onlyRow(h)['评论内容'], prefix, '没有被回复的长文接上')
   assert.equal(h.reg.status().fullText.waiting, 1)
-  assert.deepEqual(state(h).captures, [])
+  assert.deepEqual(state(h).captures.map(c => [c.reply, c.text]), [[true, '']])
 })
 
 test('全文：日报候选只认账本条目那一天——昨天日报里开头相同的那条不会被接上，今天的才会', async t => {
@@ -980,4 +985,229 @@ test('全文：放弃找全文后，提示词只提醒最近 7 天；补全成�
   const done = state(h2).records['plain|7002|2026-12-16']
   assert.equal('day' in done, false)
   assert.equal('needFullText' in done, false)
+})
+
+// ───────────── token 用量：发这条评论的全部过程 ─────────────
+const TOKEN_FIELDS = [...TABLE_FIELDS, { field_name: '输入 Token', type: 2 }, { field_name: '输出 Token', type: 2 }, { field_name: 'Token 合计', type: 2 }]
+const NEAR_NOW = new Date(1_700_000_000_000).toISOString()
+const turnStart = seq => ({ type: 'turn/start', seq, data: { turn: 1 } })
+const usageStep = (seq, input, output) => ({ type: 'assistant/message', seq, data: { usage: { inputTokens: input, outputTokens: output } } })
+const dyExec = (id, text, extra = {}, session = 's1') => ({ name: 'dy_comment', arguments: { aweme_id: id, text, ...extra }, agent: { session: { id: session } } })
+const okResult = text => ({ value: { ok: true, text }, isError: false })
+const tokensOf = (h, n = 0) => { const r = [...h.fake.records.values()][n]; return [r['输入 Token'], r['输出 Token'], r['Token 合计']] }
+/** 让这一轮对话里有几次模型调用（准备工作 + 发评论那一步） */
+const feedUsage = (h, steps, session = 's1') => {
+  h.reg.noteUsage(session, turnStart(0))
+  steps.forEach(([input, output], i) => h.reg.noteUsage(session, usageStep(i + 1, input, output)))
+}
+
+test('token 用量：发这条评论的全部过程（搜视频、看视频、发评论那一步）都记在它那一行上', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[1000, 50], [2000, 80], [3000, 120]])
+  h.reg.capture(dyExec('7001', '这条评论很短，不会被截断'), okResult('这条评论很短，不会被截断'))
+  h.writeLedger(plainLedger('7001', '这条评论很短，不会被截断', NEAR_NOW))
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [6000, 250, 6250])
+  assert.equal(h.reg.status().usage.waiting, 0)
+})
+
+test('token 用量：新一轮对话开始时清零，之前几轮聊别的不算到这条评论上', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[9000, 900], [900, 90]])
+  h.reg.noteUsage('s1', turnStart(99))
+  h.reg.noteUsage('s1', usageStep(100, 500, 40))
+  h.reg.capture(dyExec('7001', '新的一轮里发的评论'), okResult('新的一轮里发的评论'))
+  h.writeLedger(plainLedger('7001', '新的一轮里发的评论', NEAR_NOW))
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [500, 40, 540])
+})
+
+test('token 用量：同一步并发发出两条评论 → 平分；后到的那条一到，前面那一行跟着改', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[100, 10], [50, 5]])
+  h.reg.capture(dyExec('7001', '第一条评论的内容'), okResult('第一条评论的内容'))
+  h.writeLedger(plainLedger('7001', '第一条评论的内容', NEAR_NOW))
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [150, 15, 165], '只到一条时先全算给它')
+  h.reg.capture(dyExec('7002', '第二条评论的内容'), okResult('第二条评论的内容'))
+  h.writeLedger(plainLedger('7002', '第二条评论的内容', NEAR_NOW))
+  await h.reg.scan()
+  const rows = [...h.fake.records.values()]
+  assert.deepEqual([rows[0]['输入 Token'], rows[0]['输出 Token'], rows[0]['Token 合计']], [75, 8, 83], '第一条被改成一半')
+  assert.deepEqual([rows[1]['输入 Token'], rows[1]['输出 Token'], rows[1]['Token 合计']], [75, 7, 82], '第二条另一半（余数给第一条）')
+  assert.equal(h.fake.calls.filter(c => c[0] === 'update').length, 1, '只改了第一条那一行')
+})
+
+test('token 用量：表格先写、用量后到 → 那一行稍后被补上三列', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  h.writeLedger(plainLedger('7001', '先入账的评论内容', NEAR_NOW))
+  await h.reg.scan()
+  assert.equal('输入 Token' in onlyRow(h), false, '用量还没到：三列先空着')
+  assert.equal(h.reg.status().usage.waiting, 1)
+  feedUsage(h, [[800, 60]])
+  h.reg.capture(dyExec('7001', '先入账的评论内容'), okResult('先入账的评论内容'))
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [800, 60, 860])
+  assert.equal(h.reg.status().usage.waiting, 0)
+})
+
+test('token 用量：跑一轮（dy_run）一次发出三条 → 三条平分这一轮的用量', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[900, 90]])
+  const texts = ['这一轮的第一条评论', '这一轮的第二条评论', '这一轮的第三条评论']
+  h.reg.capture({ name: 'dy_run', arguments: {}, agent: { session: { id: 's1' } } }, { value: { ok: true, actions: texts.map(x => `评论「${x}」：已发（已回读确认）`) }, isError: false })
+  h.writeLedger({ comments: [], plainComments: Object.fromEntries(texts.map((x, i) => [`700${i + 1}`, { day: localDay(1_700_000_000_000), at: NEAR_NOW, text: x }])), replies: {} })
+  await h.reg.scan()
+  const rows = [...h.fake.records.values()]
+  assert.deepEqual(rows.map(r => r['Token 合计']), [330, 330, 330])
+  assert.deepEqual([rows[0]['输入 Token'], rows[0]['输出 Token']], [300, 30])
+})
+
+test('token 用量：回复别人的评论也带用量；没有经过模型（定时任务）发出的评论三列为空、不报警', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[400, 40]])
+  h.reg.capture(dyExec('7001', '这条回复本来很长很长很长很长', { reply_cid: 'c1' }), okResult('这条回复本来很长很长很长很长'))
+  h.writeLedger({ comments: [], plainComments: { 7002: { day: '2026-12-16', at: NEAR_NOW, text: '定时任务发出来的评论' } }, replies: { c1: { day: '2026-12-16', at: NEAR_NOW, aweme_id: '7001', text: '这条回复本来很长很长很长很长' + '', ok: true } } })
+  await h.reg.scan()
+  const rows = [...h.fake.records.values()]
+  const reply = rows.find(r => r['视频ID'] === '7001')
+  const timer = rows.find(r => r['视频ID'] === '7002')
+  assert.deepEqual([reply['输入 Token'], reply['输出 Token'], reply['Token 合计']], [400, 40, 440])
+  assert.equal('输入 Token' in timer, false)
+  assert.equal(h.logs.some(l => l.includes('Token')), false, '没有用量是正常情况，不报警')
+})
+
+test('token 用量：表里没有这三列时照常登记，不写也不报', async t => {
+  const h = harness(t)
+  feedUsage(h, [[100, 10]])
+  h.reg.capture(dyExec('7001', '表里没有用量列'), okResult('表里没有用量列'))
+  h.writeLedger(plainLedger('7001', '表里没有用量列', NEAR_NOW))
+  await h.reg.scan()
+  assert.equal(onlyRow(h)['评论内容'], '表里没有用量列')
+  assert.equal(h.logs.some(l => l.includes('Token')), false)
+  assert.equal(h.reg.status().skippedColumns.some(x => /Tokens/.test(x)), false)
+})
+
+test('token 用量：账本存在状态文件里，重启后接着记', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[700, 70]])
+  await h.reg.stop() // 关掉旧实例：把攒着的账写下去（真机上关 DSH 时也是这样）
+  const fake2 = fakeClient(TOKEN_FIELDS)
+  const reg2 = createRegistry({
+    config: normalizeConfig({ appId: 'cli_test', operatorName: '张三', tableId: TABLE, pollSeconds: 3600 }),
+    stateFile: h.stateFile, ledgerFile: h.ledgerFile, reportDir: h.reportDir,
+    createClient: async () => fake2, resolveSecret: async () => 'secret-1', now: () => 1_700_000_000_000,
+  })
+  reg2.capture(dyExec('7001', '重启之后才发出来的评论'), okResult('重启之后才发出来的评论'))
+  h.writeLedger(plainLedger('7001', '重启之后才发出来的评论', NEAR_NOW))
+  await reg2.scan()
+  assert.deepEqual([...fake2.records.values()][0]['Token 合计'], 770)
+  await reg2.stop()
+})
+
+test('token 用量：会话与用量事件形状不对时不抛；两天没动静的会话账本会被清掉', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  h.reg.noteUsage(undefined, usageStep(1, 1, 1))
+  h.reg.noteUsage('s1', null)
+  h.reg.noteUsage('s1', { type: 'assistant/message', seq: 1, data: { usage: { inputTokens: 'bad', outputTokens: 1 } } })
+  h.reg.noteUsage('s1', { type: 'tool/result', seq: 2, data: {} })
+  assert.equal(h.reg.status().usage.sessions, 0, '没有合法用量就没记账')
+  h.reg.noteUsage('s2', turnStart(0))
+  assert.ok(state(h).usage.s2, '新一轮开始就建账')
+  h.advance(3 * 86_400_000)
+  h.reg.noteUsage('s3', turnStart(0))
+  assert.equal(state(h).usage.s2, undefined, '两天没动静的会话被清掉')
+  assert.ok(state(h).usage.s3)
+})
+
+test('token 用量：改表失败退避重试，状态里看得到；自检信息里有「记账中的会话数」', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  h.writeLedger(plainLedger('7001', '等用量再来改表的评论', NEAR_NOW))
+  await h.reg.scan()
+  feedUsage(h, [[100, 10]])
+  h.fake.failUpdateFor.add([...h.fake.records.keys()][0])
+  h.reg.capture(dyExec('7001', '等用量再来改表的评论'), okResult('等用量再来改表的评论'))
+  await h.reg.scan()
+  assert.equal(h.reg.status().usage.waiting, 1)
+  assert.equal(h.reg.status().usage.failed, 1)
+  h.fake.failUpdateFor.clear()
+  h.advance(1000)
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [100, 10, 110])
+  assert.equal(h.reg.status().usage.sessions, 1)
+  assert.ok(h.reg.status().usage.lastUsageAt > 0)
+})
+
+test('token 用量：等不到用量就不等了（3 小时）；取不到会话时没有用量也不报错', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  h.writeLedger(plainLedger('7001', '永远不会有用量的评论', NEAR_NOW))
+  await h.reg.scan()
+  assert.equal(h.reg.status().usage.waiting, 1)
+  h.advance(3 * 60 * 60_000 - 1)
+  await h.reg.scan()
+  assert.equal(h.reg.status().usage.waiting, 1, '还没到期，继续等')
+  h.advance(2)
+  await h.reg.scan()
+  assert.equal(h.reg.status().usage.waiting, 0, '到期就不等了，行里三列保持为空')
+  assert.equal('Token 合计' in onlyRow(h), false)
+  assert.equal(h.fake.calls.filter(c => c[0] === 'update').length, 0, '不改表')
+  // 工具调用上取不到会话：记下全文，没有用量
+  const h2 = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  h2.reg.capture({ name: 'dy_comment', arguments: { aweme_id: '7001', text: '不知道是哪个会话发的' } }, okResult('不知道是哪个会话发的'))
+  h2.writeLedger(plainLedger('7001', '不知道是哪个会话发的', NEAR_NOW))
+  await h2.reg.scan()
+  assert.equal(onlyRow(h2)['评论内容'], '不知道是哪个会话发的')
+  assert.equal('Token 合计' in onlyRow(h2), false)
+  assert.equal(h2.reg.status().usage.waiting, 0, '不会有用量，不必等')
+})
+
+test('token 用量：回复只认回复的记录、普通评论只认普通记录；同一视频 30 分钟外的记录不算', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  // 两个不同的会话各发一条：s1 发普通评论、s2 发回复，都是视频 7001
+  h.reg.noteUsage('s1', turnStart(0))
+  h.reg.noteUsage('s1', usageStep(1, 100, 10))
+  h.reg.capture(dyExec('7001', '普通评论的内容'), okResult('普通评论的内容'))
+  h.reg.noteUsage('s2', turnStart(0))
+  h.reg.noteUsage('s2', usageStep(1, 200, 20))
+  h.reg.capture(dyExec('7001', '回复的内容很长很长很长', { reply_cid: 'c1' }, 's2'), okResult('回复的内容很长很长很长'))
+  const early = new Date(1_700_000_000_000 - 45 * 60_000).toISOString() // 45 分钟前入账：超出 30 分钟窗
+  h.writeLedger({
+    comments: [],
+    plainComments: { 7001: { day: '2026-12-16', at: NEAR_NOW, text: '普通评论的内容' }, 7009: { day: '2026-12-16', at: early, text: '普通评论的内容' } },
+    replies: { c1: { day: '2026-12-16', at: NEAR_NOW, aweme_id: '7001', text: '回复的内容', ok: true } },
+  })
+  await h.reg.scan()
+  const rows = [...h.fake.records.values()]
+  const plain = rows.find(r => r['评论内容'] === '普通评论的内容' && r['Token 合计'] === 110)
+  const reply = rows.find(r => r['评论内容'] === '回复的内容')
+  const stale = rows.find(r => r['评论内容'] === '普通评论的内容' && r['Token 合计'] === undefined)
+  assert.ok(plain, '普通评论拿到普通记录的用量（100+10），不会拿到回复那一份')
+  assert.deepEqual([reply['输入 Token'], reply['输出 Token'], reply['Token 合计']], [200, 20, 220], '回复拿到回复记录的用量')
+  assert.ok(stale, '30 分钟之前入账的那条对不上任何记录：三列为空')
+})
+
+test('token 用量：跑一轮的记录一轮结束才到，不受 30 分钟时间窗限制', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  feedUsage(h, [[600, 60]])
+  const early = new Date(1_700_000_000_000 - 50 * 60_000).toISOString() // 这条评论是一轮开始不久发的
+  h.writeLedger({ comments: [], plainComments: { 7001: { day: localDay(1_700_000_000_000 - 50 * 60_000), at: early, text: '一轮刚开始就发出的评论' } }, replies: {} })
+  await h.reg.scan()
+  assert.equal('Token 合计' in onlyRow(h), false)
+  // 50 分钟后一轮结束，dy_run 才返回
+  h.reg.capture({ name: 'dy_run', arguments: {}, agent: { session: { id: 's1' } } }, { value: { ok: true, actions: ['评论「一轮刚开始就发出的评论」：已发（已回读确认）'] }, isError: false })
+  await h.reg.scan()
+  assert.deepEqual(tokensOf(h), [600, 60, 660])
+})
+
+test('token 用量：不是每次模型调用都写状态文件，但停用时会把账写下去', async t => {
+  const h = harness(t, { client: fakeClient(TOKEN_FIELDS) })
+  const stat = () => { try { return readFileSync(h.stateFile, 'utf8') } catch { return '' } }
+  h.reg.noteUsage('s1', turnStart(0))
+  assert.match(stat(), /"s1"/, '第一次立刻落盘')
+  const before = stat()
+  h.reg.noteUsage('s1', usageStep(1, 100, 10))
+  h.reg.noteUsage('s1', usageStep(2, 200, 20))
+  assert.equal(stat(), before, '2 秒内的后续调用先攒着，不反复写文件')
+  await h.reg.stop()
+  assert.match(stat(), /"seq": 2/, '停用时把攒下的账（最近两次调用）写下去')
 })

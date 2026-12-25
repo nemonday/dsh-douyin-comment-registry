@@ -111,9 +111,10 @@ test('isPossiblyTruncated：以账本原文的长度为准——第 40 个字符
   assert.equal(isPossiblyTruncated('reply', t40, 100), false)
 })
 
-test('extractCaptures：回复别人的评论不记——抖音插件发出去的是截到 20 字的，返回值里的 text 是没截的长文', () => {
+test('extractCaptures：回复别人的评论不留全文（发出去的是截到 20 字的，返回值里的 text 是没截的长文），只留一条 reply 记录用来带 token 用量', () => {
   const reply = { name: 'dy_comment', arguments: { aweme_id: '7001', text: `${t40}RGB串色还没解决`, reply_cid: 'c99' } }
-  assert.deepEqual(extractCaptures(reply, { value: { ok: true, text: `${t40}RGB串色还没解决`, todayReplies: 1 }, isError: false }, at), [])
+  assert.deepEqual(extractCaptures(reply, { value: { ok: true, text: `${t40}RGB串色还没解决`, todayReplies: 1 }, isError: false }, at), [{ at, awemeId: '7001', text: '', reply: true }])
+  assert.equal(findFullText(t40, '7001', [{ at, awemeId: '7001', text: `${t40}RGB串色还没解决`, reply: true }]), null, '回复记录不会被当成全文候选')
   assert.deepEqual(extractCaptures({ ...reply, arguments: { ...reply.arguments, reply_cid: '  ' } }, { value: { ok: true, text: full }, isError: false }, at), [{ at, awemeId: '7001', text: full }], 'reply_cid 是空白等于没填')
 })
 

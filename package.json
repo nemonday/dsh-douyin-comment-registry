@@ -1,6 +1,6 @@
 {
   "name": "dsh-douyin-comment-registry",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "抖音评论登记：把抖音插件（dsh-douyin-life）真实发出的每一条评论自动登记到飞书多维表格，并写上使用者姓名；姓名和飞书凭证由每位使用者在本机设置",
   "license": "MIT",
   "type": "module",

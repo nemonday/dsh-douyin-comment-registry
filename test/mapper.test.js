@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildFields, videoLinkOf } from '../lib/mapper.js'
+import { buildFields, videoLinkOf, usageFields } from '../lib/mapper.js'
 import { DEFAULT_FIELD_MAP } from '../lib/config.js'
 
 const tableFields = [
@@ -85,4 +85,20 @@ test('buildFields：日期列或链接列被建成了文本时，降级成可读
   assert.equal(out.视频链接, 'https://www.douyin.com/video/7001')
   assert.deepEqual(skipped, [])
   assert.match(out.日期, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/)
+})
+
+test('buildFields：带用量时写「输入 Token」「输出 Token」「Token 合计」三列（只认数字列）；表里没有这几列就静默跳过', () => {
+  const tokenFields = [...tableFields, { field_name: '输入 Token', type: 2 }, { field_name: '输出 Token', type: 2 }, { field_name: 'Token 合计', type: 2 }]
+  const usage = { input: 6000, output: 250, total: 6250 }
+  const withCols = buildFields({ record: comment, operatorName: '张三', fieldMap: DEFAULT_FIELD_MAP, fields: tokenFields, usage })
+  assert.deepEqual([withCols.fields['输入 Token'], withCols.fields['输出 Token'], withCols.fields['Token 合计']], [6000, 250, 6250])
+  assert.equal(withCols.skipped.includes('inputTokens'), false)
+  const withoutCols = buildFields({ record: comment, operatorName: '张三', fieldMap: DEFAULT_FIELD_MAP, fields: tableFields, usage })
+  assert.equal('输入 Token' in withoutCols.fields, false)
+  assert.equal(withoutCols.skipped.some(role => /Tokens/.test(role)), false, '没有这几列不算「没能写进去」，不报警')
+  const noUsage = buildFields({ record: comment, operatorName: '张三', fieldMap: DEFAULT_FIELD_MAP, fields: tokenFields })
+  assert.equal('Token 合计' in noUsage.fields, false, '没有用量就不写这三列')
+  assert.deepEqual(usageFields(usage, DEFAULT_FIELD_MAP, tokenFields), { '输入 Token': 6000, '输出 Token': 250, 'Token 合计': 6250 })
+  assert.deepEqual(usageFields(usage, DEFAULT_FIELD_MAP, [{ field_name: '输入 Token', type: 1 }]), {}, '被建成文本的列不写数字')
+  assert.deepEqual(usageFields(null, DEFAULT_FIELD_MAP, tokenFields), {})
 })
